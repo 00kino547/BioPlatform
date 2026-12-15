@@ -160,6 +160,11 @@ const envSchema = z.object({
   UPDATE_CRITICAL_STALE_THRESHOLD: z.coerce.number().int().min(2).default(3),
   UPDATE_CHECK_INCLUDE_PRERELEASES: z.string().default("false").transform(boolFromEnv),
   JWT_SECRET: z.string().min(32),
+  // Optional: previous JWT secret for key rotation. When set, tokens signed with
+  // the old secret will still be verified (but new tokens use JWT_SECRET).
+  // This enables zero-downtime key rotation: deploy with both secrets, wait for
+  // all old tokens to expire, then remove JWT_SECRET_OLD.
+  JWT_SECRET_OLD: z.string().min(32).optional(),
   // `.default("7d")` only covers an *absent* var: an empty value (`JWT_EXPIRES_IN=`)
   // would otherwise reach jsonwebtoken and throw "invalid expiresIn option" at the
   // first sign. Coerce a blank/whitespace value back to the 7d default so a
@@ -168,7 +173,7 @@ const envSchema = z.object({
     .string()
     .default("7d")
     .transform((value) => value.trim() || "7d"),
-  TRUST_PROXY: z.coerce.number().int().min(0).default(1),
+  TRUST_PROXY: z.coerce.number().int().min(0).default(0),
   AUTH_LOCK_POLICY: z.enum(["block", "trusted_ip", "email"]).default("trusted_ip"),
   AUTH_LOCK_DURATION_MINUTES: z.coerce.number().int().default(-1),
   AUTH_UNLOCK_TOKEN_TTL_MINUTES: z.coerce.number().int().default(30),
@@ -184,6 +189,10 @@ const envSchema = z.object({
   SSO_CALLBACK_URL: z.string().url().or(z.literal("")).default(""),
   SSO_SIGNUP_REQUIRES_INVITE: z.string().default("true").transform(boolFromEnv),
   SSO_2FA_BYPASS_ALLOWED: z.string().default("false").transform(boolFromEnv),
+  // PocketBase: when true, a PB-verified email matching an existing VERIFIED account
+  // will auto-link and sign in (diverges from social SSO which returns 409).
+  // Default false for security — requires explicit linking via Security tab.
+  PB_AUTO_LINK_VERIFIED_EMAIL: z.string().default("false").transform(boolFromEnv),
   STORAGE_PROVIDER: z.enum(["local", "r2", "b2", "s3"]).default("local"),
   LOCAL_STORAGE_PATH: z.string().default("./uploads"),
   ORPHAN_CLEANUP_ENABLED: z.string().default("true").transform(boolFromEnv),

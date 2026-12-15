@@ -420,6 +420,19 @@ test("any signed-in user can link their own verified SSO identity, then sign in 
   assert.equal((exchangeData.user as Record<string, unknown>).id, linker.id);
 });
 
+test("enterprise SSO link requires full auth (disabled account)", async () => {
+  await cleanSso();
+  const free = await mkUser("sso_link_disabled");
+  await prisma.user.update({ where: { id: free.id }, data: { disabledAt: new Date(), disabledReason: "dmca" } });
+  const freeAuth = { Authorization: `Bearer ${signAuth(free.id)}` };
+  const startBad = await request("/api/auth/sso/start", {
+    method: "POST",
+    headers: { ...freeAuth, "Content-Type": "application/json" },
+    body: JSON.stringify({ configId: "00000000-0000-0000-0000-000000000000", mode: "link" }),
+  });
+  assert.equal(startBad.status, 423);
+});
+
 test("domain-restricted SSO rejects emails outside allowedDomains", async () => {
   await cleanSso();
   installOidcMock();

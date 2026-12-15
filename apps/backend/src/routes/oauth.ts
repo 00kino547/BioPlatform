@@ -10,6 +10,7 @@ import { getEnv } from "../config/env.js";
 import { requireAuth } from "../middleware/auth.js";
 import { isRegistrationProbeAllowed, authRateLimit, recordRegProbe } from "../middleware/rateLimit.js";
 import { isIpAbuseWhitelisted } from "../lib/antiAbuseWhitelist.js";
+import { signJwt, verifyJwtWithPurpose, type JwtPayload } from "../lib/jwt.js";
 import {
   buildAuthorizeUrl,
   exchangeAuthCode,
@@ -32,6 +33,7 @@ import type { InviteDb } from "../lib/inviteService.js";
 import { dispatchWebhookEvent } from "../lib/webhook.js";
 import { isAccountSsoForced, ssoForceBlocksLogin } from "../lib/ssoEnforcement.js";
 import { signToken, signTwoFactorToken, userPublic } from "./auth.js";
+import { bumpAuthVersion } from "../lib/authVersion.js";
 import { isReservedSlug } from "../lib/reservedSlugs.js";
 import { getPocketbaseConfig } from "../lib/pocketbase/config.js";
 import { confirmCollectionAuth, type PbAuthRecordIdentity } from "../lib/pocketbase/client.js";
@@ -87,15 +89,14 @@ const EXCHANGE_TTL_SECONDS = 10 * 60;
 const SIGNUP_TTL_SECONDS = 15 * 60;
 
 function oauthJwt<T>(payload: T, expiresInSeconds: number): string {
-  return jwt.sign(payload as jwt.JwtPayload, getEnv().JWT_SECRET, {
+  return signJwt(payload as jwt.JwtPayload, {
     expiresIn: expiresInSeconds,
   });
 }
 
 function verifyOauthJwt<T>(token: string, purpose: string): T | null {
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as Record<string, unknown> & { purpose: string };
-    if (payload.purpose !== purpose) return null;
+    const payload = verifyJwtWithPurpose(token, purpose as JwtPayload["purpose"]);
     return payload as T;
   } catch {
     return null;
@@ -174,29 +175,36 @@ router.post("/start", async (req, res) => {
     return res.status(400).json({ success: false, error: `${provider} sign-in is not configured` });
   }
 
-  let linkUserId: string | undefined;
   if (mode === "link") {
-    const authHeader = req.headers.authorization;
-    if (!authHeader?.startsWith("Bearer ")) {
-      return res.status(401).json({ success: false, error: "Login required to link an account" });
-    }
-    try {
-      const payload = jwt.verify(authHeader.slice(7), getEnv().JWT_SECRET) as {
-        userId?: string;
-        purpose?: string;
-      };
-      if (!payload.userId || payload.purpose !== "auth") {
-        return res.status(401).json({ success: false, error: "Invalid token" });
+    return requireAuth(req, res, async () => {
+      const linkUserId = req.userId;
+      if (!linkUserId) {
+        return res.status(401).json({ success: false, error: "Login required to link an account" });
       }
-      linkUserId = payload.userId;
-    } catch {
-      return res.status(401).json({ success: false, error: "Invalid token" });
-    }
+      const { verifier, challenge } = pkceChallenge();
+      const state = oauthJwt<OAuthStatePayload>(
+        { purpose: "oauth_state", provider, mode, verifier, invite, linkUserId },
+        STATE_TTL_SECONDS
+      );
+      setStateCookie(req, res, state);
+
+      const redirectUrl = buildAuthorizeUrl({
+        provider,
+        clientId: creds.clientId,
+        redirectUri: ssoRedirectUri(),
+        state,
+        codeChallenge: challenge,
+      });
+
+      if (returnPath) res.cookie("oauth_return", returnPath, { path: "/api/auth/oauth/callback", maxAge: STATE_TTL_SECONDS * 1000, sameSite: "lax" });
+
+      return res.json({ success: true, data: { redirectUrl } });
+    });
   }
 
   const { verifier, challenge } = pkceChallenge();
   const state = oauthJwt<OAuthStatePayload>(
-    { purpose: "oauth_state", provider, mode, verifier, invite, linkUserId },
+    { purpose: "oauth_state", provider, mode, verifier, invite },
     STATE_TTL_SECONDS
   );
   setStateCookie(req, res, state);
@@ -741,7 +749,7 @@ router.post("/exchange", async (req, res) => {
 const signupSchema = z.object({
   signupToken: z.string().min(1),
   username: z
-    .string({ required_error: "Username is required" })
+    .string()
     .min(3, "Username must be at least 3 characters")
     .max(32, "Username must be 32 characters or fewer")
     .regex(/^[a-z0-9_-]+$/, "Username can only contain lowercase letters, numbers, underscores, and hyphens")
@@ -777,7 +785,7 @@ router.post("/signup", async (req, res) => {
   const fingerprint = req.authFingerprint;
   if (fingerprint?.ip) {
     const allowlisted = await isIpAbuseWhitelisted(fingerprint.ip);
-    if (!allowlisted && !isRegistrationProbeAllowed(fingerprint.ip)) {
+    if (!allowlisted && !(await isRegistrationProbeAllowed(fingerprint.ip))) {
       return res.status(429).json({
         success: false,
         error: "Too many registration attempts. Please try again later.",
@@ -950,9 +958,8 @@ router.post("/signup", async (req, res) => {
       });
     }
 
-    const verifyToken = jwt.sign(
+    const verifyToken = signJwt(
       { userId: created.u.id, email: created.u.email, purpose: "email_verify" },
-      env.JWT_SECRET,
       { expiresIn: `${env.EMAIL_VERIFY_TOKEN_TTL_HOURS}h` as jwt.SignOptions["expiresIn"] }
     );
     const verifyUrl = `${env.CORS_ORIGIN}/verify-email?token=${encodeURIComponent(verifyToken)}`;
@@ -980,7 +987,7 @@ router.post("/signup", async (req, res) => {
   } catch (err) {
     if (err instanceof InviteError) {
       if (err.status === 409) {
-        if (req.authFingerprint?.ip) recordRegProbe(req.authFingerprint.ip);
+        if (req.authFingerprint?.ip) await recordRegProbe(req.authFingerprint.ip);
         return res.status(409).json({ success: false, error: err.message });
       }
       return res.status(400).json({ success: false, error: err.message });
@@ -1056,11 +1063,18 @@ router.delete("/accounts/:provider/:providerAccountId", requireAuth, async (req,
   }
 
   await prisma.oAuthAccount.delete({ where: { id: account.id } });
+
+  // A4 — invalidate sessions when removing an OAuth identity.
+  await bumpAuthVersion(userId);
+
   res.json({ success: true, data: { removed: true } });
 });
 
 const settingsSchema = z.object({
   oauthBypass2fa: z.boolean(),
+  // Current password or 2FA token required to change this security-sensitive setting.
+  currentPassword: z.string().optional(),
+  totpCode: z.string().optional(),
 });
 
 router.put("/settings", requireAuth, async (req, res) => {
@@ -1075,10 +1089,44 @@ router.put("/settings", requireAuth, async (req, res) => {
     });
   }
 
+  const user = await prisma.user.findUnique({
+    where: { id: req.userId },
+    select: { passwordHash: true, totpSecret: true, oauthBypass2fa: true },
+  });
+  if (!user) {
+    return res.status(404).json({ success: false, error: "User not found" });
+  }
+
+  // Require re-authentication (password or TOTP) before allowing 2FA bypass change.
+  // This prevents an attacker who has compromised a session from enabling the bypass.
+  let verified = false;
+  if (parsed.data.currentPassword && user.passwordHash) {
+    const bcrypt = await import("bcrypt");
+    verified = await bcrypt.compare(parsed.data.currentPassword, user.passwordHash);
+  } else if (parsed.data.totpCode && user.totpSecret) {
+    const { verifyTotpCode } = await import("../lib/totp.js");
+    verified = await verifyTotpCode(parsed.data.totpCode, user.totpSecret);
+  }
+
+  if (!verified) {
+    return res.status(401).json({
+      success: false,
+      error: "Current password or 2FA code required to change this setting",
+    });
+  }
+
+  // No-op if the value is the same.
+  if (user.oauthBypass2fa === parsed.data.oauthBypass2fa) {
+    return res.json({ success: true, data: { oauthBypass2fa: user.oauthBypass2fa } });
+  }
+
   await prisma.user.update({
     where: { id: req.userId },
     data: { oauthBypass2fa: parsed.data.oauthBypass2fa },
   });
+
+  // A4 — invalidate sessions on security-sensitive setting change.
+  await bumpAuthVersion(req.userId!);
 
   res.json({ success: true, data: { oauthBypass2fa: parsed.data.oauthBypass2fa } });
 });
@@ -1281,11 +1329,10 @@ router.post("/pocketbase/exchange", authRateLimit, async (req, res) => {
     return issueLoginResponse(res, account.user, bypass);
   }
 
-  // (2) PB-verified email matching an existing account → auto-link.
-  // This intentionally DIVERGES from social SSO (A2 → 409 "log in and link"):
-  // PocketBase is operator-controlled, so a PB-verified address is a first-party
-  // identity in the same trust domain as Enterprise SSO — the caller proving the
-  // mailbox through PB is good enough to attach the identity and sign in.
+  // (2) PB-verified email matching an existing account → auto-link (opt-in).
+  // This diverges from social SSO (A2 → 409 "log in and link") but can be enabled
+  // for operators who trust their PocketBase deployment as a first-party identity
+  // provider in the same trust domain. Default is OFF for security.
   if (identity.email && identity.emailVerified) {
     const existingUser = await prisma.user.findUnique({ where: { email: identity.email.toLowerCase() } });
     if (existingUser) {
@@ -1324,33 +1371,42 @@ router.post("/pocketbase/exchange", authRateLimit, async (req, res) => {
             data: { emailVerified: true, emailVerifiedAt: new Date() },
           });
         });
+
+        // A4 — invalidate sessions on email verification.
+        await bumpAuthVersion(existingUser.id);
         if (!(await ssoForceBlocksLogin(res, existingUser.id))) return;
         const bypass = env.SSO_2FA_BYPASS_ALLOWED && existingUser.oauthBypass2fa;
         return issueLoginResponse(res, existingUser, bypass);
       }
-      // Verified account: attach the PB identity and sign in.
-      await prisma.oAuthAccount.upsert({
-        where: { provider_providerAccountId: { provider: PB_PROVIDER, providerAccountId: identity.id } },
-        create: {
-          userId: existingUser.id,
-          provider: PB_PROVIDER,
-          providerAccountId: identity.id,
-          email: identity.email,
-          emailVerified: true,
-          displayName: identity.name,
-          avatarUrl: identity.avatarUrl,
-        },
-        update: {
-          userId: existingUser.id,
-          email: identity.email,
-          emailVerified: true,
-          displayName: identity.name,
-          avatarUrl: identity.avatarUrl,
-        },
+      // Verified account: require explicit linking unless PB_AUTO_LINK_VERIFIED_EMAIL is enabled.
+      if (env.PB_AUTO_LINK_VERIFIED_EMAIL) {
+        await prisma.oAuthAccount.upsert({
+          where: { provider_providerAccountId: { provider: PB_PROVIDER, providerAccountId: identity.id } },
+          create: {
+            userId: existingUser.id,
+            provider: PB_PROVIDER,
+            providerAccountId: identity.id,
+            email: identity.email,
+            emailVerified: true,
+            displayName: identity.name,
+            avatarUrl: identity.avatarUrl,
+          },
+          update: {
+            userId: existingUser.id,
+            email: identity.email,
+            emailVerified: true,
+            displayName: identity.name,
+            avatarUrl: identity.avatarUrl,
+          },
+        });
+        if (!(await ssoForceBlocksLogin(res, existingUser.id))) return;
+        const bypass = env.SSO_2FA_BYPASS_ALLOWED && existingUser.oauthBypass2fa;
+        return issueLoginResponse(res, existingUser, bypass);
+      }
+      return res.status(409).json({
+        success: false,
+        error: "An account with this email already exists. Sign in to it and link PocketBase from the Security tab.",
       });
-      if (!(await ssoForceBlocksLogin(res, existingUser.id))) return;
-      const bypass = env.SSO_2FA_BYPASS_ALLOWED && existingUser.oauthBypass2fa;
-      return issueLoginResponse(res, existingUser, bypass);
     }
   }
 

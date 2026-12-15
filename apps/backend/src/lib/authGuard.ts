@@ -1,9 +1,10 @@
 import { randomUUID, createHash } from "crypto";
 import type { Request, Response } from "express";
-import jwt from "jsonwebtoken";
 import { prisma } from "./prisma.js";
 import { getEnv } from "../config/env.js";
 import { isIpAbuseWhitelisted } from "./antiAbuseWhitelist.js";
+import { getCacheDriver } from "./cache.js";
+import { verifyJwtWithPurpose } from "./jwt.js";
 
 export const AUTH_COOKIE = "bio_sid";
 
@@ -115,39 +116,68 @@ function retryAfterSeconds(rows: BlockRow[]): number | null {
   return max > 0 ? max : null;
 }
 
-const SUBTHRESHOLD_TTL_MS = 30 * 60 * 1000;
-const subthresholdCounts = new Map<string, { count: number; seenAt: number }>();
-
-function subthresholdKey(kind: FingerprintKind, value: string): string {
-  return `${kind}\u0000${value}`;
-}
-
-function subthresholdCount(kind: FingerprintKind, value: string): number {
-  const entry = subthresholdCounts.get(subthresholdKey(kind, value));
-  if (!entry) return 0;
-  if (Date.now() - entry.seenAt > SUBTHRESHOLD_TTL_MS) {
-    subthresholdCounts.delete(subthresholdKey(kind, value));
-    return 0;
-  }
-  return entry.count;
-}
-
-function setSubthresholdCount(kind: FingerprintKind, value: string, count: number): void {
-  subthresholdCounts.set(subthresholdKey(kind, value), { count, seenAt: Date.now() });
-}
-
-function clearSubthreshold(kind: FingerprintKind, value: string): void {
-  subthresholdCounts.delete(subthresholdKey(kind, value));
-}
-
-/** Test-support helper: wipe the in-memory sub-threshold failure counter.
+/** Test-support helper: wipe the in-process fallback sub-threshold counter.
  *  The map is keyed partly by client IP, which all tests share (127.0.0.1), so
  *  without a reset an earlier file's failures leak into a later file's lockout
- *  assertions even after `prisma.authBan.deleteMany()`. Production logic is
- *  unaffected — these are only provisional "below-threshold" tallies that expire
- *  via SUBTHRESHOLD_TTL_MS anyway. */
+ *  assertions even after `prisma.authBan.deleteMany()`. Cache-driver counts
+ *  are keyed per fingerprint and expire via SUBTHRESHOLD_TTL_MS; tests use
+ *  unique fingerprints per case. Production lockout above the threshold is
+ *  persisted in the authBan table regardless. */
 export function resetAuthGuardSubthresholds(): void {
-  subthresholdCounts.clear();
+  localSubthresholdCounts.clear();
+}
+
+const SUBTHRESHOLD_TTL_MS = 30 * 60 * 1000;
+const SUBTHRESHOLD_CACHE_PREFIX = "auth:subthreshold:";
+
+/**
+ * In-process fallback counters, used ONLY when the shared cache driver is
+ * unavailable (incr returns null). The previous get/set implementation
+ * failed open in exactly that case: every read returned 0, every write was
+ * swallowed by the driver, the threshold was never reached, and no authBan
+ * row was ever written — unlimited password attempts. A per-instance
+ * fallback degrades multi-instance accuracy but keeps lockout enforced.
+ */
+const localSubthresholdCounts = new Map<string, { count: number; expiresAt: number }>();
+
+function subthresholdCacheKey(kind: FingerprintKind, value: string): string {
+  return `${SUBTHRESHOLD_CACHE_PREFIX}${kind}\u0000${value}`;
+}
+
+function localIncrSubthreshold(key: string): number {
+  const now = Date.now();
+  const entry = localSubthresholdCounts.get(key);
+  const count = entry && now <= entry.expiresAt ? entry.count + 1 : 1;
+  localSubthresholdCounts.set(key, { count, expiresAt: now + SUBTHRESHOLD_TTL_MS });
+  return count;
+}
+
+/**
+ * Atomically increment the sub-threshold tally for one fingerprint field and
+ * return the new count (including the current attempt). Shared-cache
+ * increments keep multi-instance deployments consistent; the local fallback
+ * keeps enforcement alive when the cache backend is down.
+ */
+async function incrSubthreshold(kind: FingerprintKind, value: string): Promise<number> {
+  const key = subthresholdCacheKey(kind, value);
+  try {
+    const shared = await getCacheDriver().incr(key, SUBTHRESHOLD_TTL_MS);
+    if (shared !== null) return shared;
+  } catch {
+    // fall through to the in-process counter
+  }
+  return localIncrSubthreshold(key);
+}
+
+async function clearSubthreshold(kind: FingerprintKind, value: string): Promise<void> {
+  const key = subthresholdCacheKey(kind, value);
+  localSubthresholdCounts.delete(key);
+  try {
+    await getCacheDriver().del(key);
+  } catch {
+    // Cache failure: best effort — the local tally is already cleared and
+    // the persistent authBan row (when locking) is the source of truth.
+  }
 }
 
 async function applyLockout(
@@ -173,7 +203,7 @@ async function applyLockout(
       update: { failCount, permanent, lockedUntil },
       create: { kind, value, failCount, permanent, lockedUntil },
     });
-    clearSubthreshold(kind, value);
+    await clearSubthreshold(kind, value);
   }
 
   const locked = permanent || lockedUntil !== null;
@@ -203,12 +233,15 @@ export async function recordFailure(
 
   for (const [kind, value] of fields) {
     const existing = await prisma.authBan.findUnique({ where: { kind_value: { kind, value } } });
-    const prior = Math.max(existing?.failCount ?? 0, subthresholdCount(kind, value));
-    const count = prior + 1;
+    // Atomic increment first (includes this attempt), then reconcile with any
+    // persisted ban count. cacheCount-1 is the pre-existing tally; taking the
+    // max with the persisted failCount preserves the old semantics when a
+    // prior ban row exists but the sub-threshold tally was cleared at lock
+    // time. Concurrent attempts now receive distinct counts instead of
+    // racing on a get-then-set pair.
+    const cacheCount = await incrSubthreshold(kind, value);
+    const count = Math.max(existing?.failCount ?? 0, cacheCount - 1) + 1;
     penalties.push(await applyLockout(kind, value, count));
-    if (count <= MAX_FREE_ATTEMPTS) {
-      setSubthresholdCount(kind, value, count);
-    }
   }
 
   return penalties;
@@ -218,15 +251,15 @@ export async function recordSuccess(fingerprint: Fingerprint, accountId?: string
   await prisma.authBan.deleteMany({
     where: { kind: { in: ["IP", "COOKIE", "UA"] }, value: { in: [fingerprint.ip, fingerprint.cookie, fingerprint.userAgent] } },
   });
-  clearSubthreshold("IP", fingerprint.ip);
-  clearSubthreshold("COOKIE", fingerprint.cookie);
-  clearSubthreshold("UA", fingerprint.userAgent);
+  await clearSubthreshold("IP", fingerprint.ip);
+  await clearSubthreshold("COOKIE", fingerprint.cookie);
+  await clearSubthreshold("UA", fingerprint.userAgent);
 
   if (accountId) {
     await prisma.authBan.deleteMany({
       where: { kind: "ACCOUNT", value: accountId },
     });
-    clearSubthreshold("ACCOUNT", accountId);
+    await clearSubthreshold("ACCOUNT", accountId);
     await prisma.user.update({
       where: { id: accountId },
       data: { lastLoginIp: fingerprint.ip, lastLoginAt: new Date() },
@@ -318,8 +351,7 @@ async function findUserByIdentifier(identifier: string) {
 
 function userFromTwoFactorToken(token: string): { id: string } | null {
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as { userId: string; purpose?: string };
-    if (payload.purpose !== "twofactor") return null;
+    const payload = verifyJwtWithPurpose(token, "twofactor");
     return { id: payload.userId };
   } catch {
     return null;

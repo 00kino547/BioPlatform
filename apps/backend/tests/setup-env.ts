@@ -116,6 +116,8 @@ process.env.POCKETBASE_ADMIN_EMAIL = "admin@x.test";
 process.env.POCKETBASE_ADMIN_PASSWORD = "secret";
 process.env.POCKETBASE_AUTH_COLLECTION = "users";
 process.env.POCKETBASE_OAUTH_ENABLED = "true";
+// Test the opt-in auto-link behavior for verified accounts (secure default is 409).
+process.env.PB_AUTO_LINK_VERIFIED_EMAIL = "true";
 
 // Deterministic captcha env for tests (disabled — password login is exercised
 // without external Turnstile round-trips).

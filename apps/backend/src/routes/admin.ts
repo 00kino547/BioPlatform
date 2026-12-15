@@ -443,55 +443,63 @@ router.patch("/users/:id", requirePermission(PERMISSIONS.USERS_MANAGE), requireN
     data.inviteBannedAt = null;
   }
 
-  try {
-    const user = await prisma.$transaction(async (tx) => {
-      const u = await tx.user.update({
-        where: { id },
-        data,
-        select: userSelect,
+    const sensitiveFields = ["email", "roleId", "tier"];
+    const shouldBumpAuthVersion = sensitiveFields.some((f) => f in data);
+
+    try {
+      const user = await prisma.$transaction(async (tx) => {
+        const u = await tx.user.update({
+          where: { id },
+          data,
+          select: userSelect,
+        });
+
+        if (updates.inviteBanned === true) {
+          // A ban revokes event and role-quota codes. Codes the account *paid for*
+          // stay live on purpose: a banned customer must still be able to hand a
+          // purchased code to someone. Their balance is bounded by the 14-day
+          // purchased window instead, and the expiry sweep restores whatever is
+          // left once it closes.
+          await tx.inviteCode.updateMany({
+            where: { createdById: id, purchased: false, usedAt: null, revokedAt: null },
+            data: { revokedAt: new Date() },
+          });
+
+          // The earned grants go too, not just their codes. `applyInviteBanPolicy`
+          // overwrites the balance with the purchased remainder, so leaving live event
+          // and role grants behind would leave the ledger disagreeing with the
+          // counter that generation reads.
+          await tx.inviteCreditGrant.updateMany({
+            where: {
+              userId: id,
+              source: { not: "PURCHASED" },
+              revokedAt: null,
+              recoveredAt: null,
+            },
+            data: { revokedAt: new Date() },
+          });
+
+          const banPolicy = await applyInviteBanPolicy(id, tx as unknown as InviteDb);
+          await tx.user.update({ where: { id }, data: banPolicy });
+        }
+
+        if (updates.username) {
+          await tx.profile.updateMany({ where: { userId: id, isPrimary: true }, data: { slug: updates.username } });
+        }
+
+        return u;
       });
 
-      if (updates.inviteBanned === true) {
-        // A ban revokes event and role-quota codes. Codes the account *paid for*
-        // stay live on purpose: a banned customer must still be able to hand a
-        // purchased code to someone. Their balance is bounded by the 14-day
-        // purchased window instead, and the expiry sweep restores whatever is
-        // left once it closes.
-        await tx.inviteCode.updateMany({
-          where: { createdById: id, purchased: false, usedAt: null, revokedAt: null },
-          data: { revokedAt: new Date() },
-        });
-
-        // The earned grants go too, not just their codes. `applyInviteBanPolicy`
-        // overwrites the balance with the purchased remainder, so leaving live event
-        // and role grants behind would leave the ledger disagreeing with the
-        // counter that generation reads.
-        await tx.inviteCreditGrant.updateMany({
-          where: {
-            userId: id,
-            source: { not: "PURCHASED" },
-            revokedAt: null,
-            recoveredAt: null,
-          },
-          data: { revokedAt: new Date() },
-        });
-
-        const banPolicy = await applyInviteBanPolicy(id, tx as unknown as InviteDb);
-        await tx.user.update({ where: { id }, data: banPolicy });
+      // A4 — invalidate sessions on email/role/tier changes.
+      if (shouldBumpAuthVersion) {
+        await bumpAuthVersion(id);
       }
 
-      if (updates.username) {
-        await tx.profile.updateMany({ where: { userId: id, isPrimary: true }, data: { slug: updates.username } });
-      }
-
-      return u;
-    });
-
-    dispatchWebhookEvent(id, "user.updated", {
-      userId: id,
-      updatedBy: req.userId,
-      fields: Object.keys(data),
-      updatedAt: new Date().toISOString(),
+      dispatchWebhookEvent(id, "user.updated", {
+        userId: id,
+        updatedBy: req.userId,
+        fields: Object.keys(data),
+        updatedAt: new Date().toISOString(),
     });
 
     const passkeys = await prisma.passkey.findMany({

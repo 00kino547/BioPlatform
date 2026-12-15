@@ -12,12 +12,11 @@
 // caller. There is deliberately no "look up anyone's report by id" endpoint.
 
 import { Router, type NextFunction, type Request, type Response } from "express";
-import jwt from "jsonwebtoken";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
-import { getEnv } from "../config/env.js";
 import { requireAuth } from "../middleware/auth.js";
 import { DMCA_REPORT_MAX, DMCA_APPEAL_MAX, DMCA_NOTE_MAX } from "../lib/dmca.config.js";
+import { verifyJwtWithPurpose } from "../lib/jwt.js";
 import {
   TakedownValidationError,
   disabledStateFor,
@@ -67,17 +66,11 @@ const submitSchema = z.object({
    * they failed to tick, not handed the parser's internals.
    */
   goodFaith: z
-    .boolean({
-      required_error: "You must confirm the good-faith belief statement",
-      invalid_type_error: "You must confirm the good-faith belief statement",
-    })
+    .boolean()
     .refine((v) => v === true, { message: "You must confirm the good-faith belief statement" }),
   /** § 512(c)(3)(A)(v) — accuracy under penalty of perjury. */
   accurate: z
-    .boolean({
-      required_error: "You must confirm the accuracy statement",
-      invalid_type_error: "You must confirm the accuracy statement",
-    })
+    .boolean()
     .refine((v) => v === true, { message: "You must confirm the accuracy statement" }),
   /** § 512(c)(3)(A)(vi) — the claimant's physical or electronic signature. */
   signature: z.string().trim().min(2, "Type your full name as your signature").max(200),
@@ -139,8 +132,8 @@ async function optionalAuth(req: Request, _res: Response, next: NextFunction) {
   if (header?.startsWith("Bearer ")) {
     try {
       const token = header.slice(7);
-      const payload = jwt.verify(token, getEnv().JWT_SECRET) as { userId: string; purpose?: string; av?: number };
-      if (payload.purpose === "auth" && payload.userId) {
+      const payload = verifyJwtWithPurpose(token, "auth");
+      if (payload.userId) {
         const user = await prisma.user.findUnique({
           where: { id: payload.userId },
           select: { id: true, authVersion: true, disabledAt: true },

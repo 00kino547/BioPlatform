@@ -14,6 +14,7 @@ import {
   type AuthAccount,
 } from "../lib/authGuard.js";
 import { isIpAbuseWhitelisted } from "../lib/antiAbuseWhitelist.js";
+import { getCacheDriver } from "../lib/cache.js";
 
 const PROTECTED_PATHS = new Set([
   "/login",
@@ -41,25 +42,61 @@ const PERMANENT_MESSAGE = "Too many failed attempts. Access has been blocked.";
 const EMAIL_UNLOCK_MESSAGE = "Too many failed attempts. Your account is locked — check your email to unlock it.";
 const REG_PROBE_WINDOW_MS = 60_000;
 const REG_PROBE_MAX = 10;
-const regProbes = new Map<string, number[]>();
+const REG_PROBE_CACHE_PREFIX = "ratelimit:regprobe:";
 
-function checkRegProbe(ip: string): boolean {
-  const now = Date.now();
-  const timestamps = regProbes.get(ip) ?? [];
-  const recent = timestamps.filter((t) => now - t < REG_PROBE_WINDOW_MS);
-  if (recent.length >= REG_PROBE_MAX) return false;
-  return true;
+/**
+ * In-process fallback for registration probes, used only when the shared
+ * cache driver is unavailable (incr returns null). The previous
+ * implementation failed open in that case (check returned "allow", record
+ * was swallowed), so a dead Redis silently disabled the probe limit. A
+ * per-instance fallback keeps the limit enforced per instance.
+ * Window semantics: sliding TTL refreshed on each recorded probe (the
+ * counter resets after REG_PROBE_WINDOW_MS without a probe), replacing the
+ * earlier per-timestamp sliding window.
+ */
+const localRegProbes = new Map<string, { count: number; expiresAt: number }>();
+
+function localRegProbeCount(ip: string): number {
+  const entry = localRegProbes.get(ip);
+  if (!entry) return 0;
+  if (Date.now() > entry.expiresAt) {
+    localRegProbes.delete(ip);
+    return 0;
+  }
+  return entry.count;
 }
 
-export function recordRegProbe(ip: string): void {
-  const now = Date.now();
-  const timestamps = regProbes.get(ip) ?? [];
-  const recent = timestamps.filter((t) => now - t < REG_PROBE_WINDOW_MS);
-  recent.push(now);
-  regProbes.set(ip, recent);
+async function checkRegProbe(ip: string): Promise<boolean> {
+  const key = `${REG_PROBE_CACHE_PREFIX}${ip}`;
+  try {
+    const value = await getCacheDriver().get(key);
+    if (value !== null) {
+      const parsed = Number.parseInt(value, 10);
+      // Legacy JSON values (pre-counter format) parse as NaN -> local count.
+      const count = Number.isFinite(parsed) ? parsed : localRegProbeCount(ip);
+      return count < REG_PROBE_MAX;
+    }
+  } catch {
+    // fall through to the in-process counter
+  }
+  return localRegProbeCount(ip) < REG_PROBE_MAX;
 }
 
-export function isRegistrationProbeAllowed(ip: string): boolean {
+export async function recordRegProbe(ip: string): Promise<void> {
+  const key = `${REG_PROBE_CACHE_PREFIX}${ip}`;
+  try {
+    const shared = await getCacheDriver().incr(key, REG_PROBE_WINDOW_MS);
+    if (shared !== null) return;
+  } catch {
+    // fall through to the in-process counter
+  }
+  const now = Date.now();
+  const entry = localRegProbes.get(ip);
+  const count = entry && now <= entry.expiresAt ? entry.count + 1 : 1;
+  localRegProbes.set(ip, { count, expiresAt: now + REG_PROBE_WINDOW_MS });
+}
+
+export async function isRegistrationProbeAllowed(ip: string): Promise<boolean> {
   return checkRegProbe(ip);
 }
 
@@ -114,7 +151,7 @@ async function recordOutcome(req: Request, res: Response, status: number, body: 
       penalty: pickWorstPenalty(penalties),
     });
   } else if (status === 409 && req.path === "/register" && fingerprint) {
-    recordRegProbe(fingerprint.ip);
+    await recordRegProbe(fingerprint.ip);
   }
 }
 
@@ -156,7 +193,7 @@ export function authRateLimit(req: Request, res: Response, next: NextFunction) {
         const allowlisted = req.authFingerprint.ip
           ? await isIpAbuseWhitelisted(req.authFingerprint.ip)
           : false;
-        if (!allowlisted && !checkRegProbe(req.authFingerprint.ip)) {
+        if (!allowlisted && !(await checkRegProbe(req.authFingerprint.ip))) {
           res.status(429).json({ success: false, error: "Too many registration attempts. Please try again later." });
           return;
         }

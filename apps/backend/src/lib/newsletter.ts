@@ -1,8 +1,8 @@
-import jwt from "jsonwebtoken";
 import { type Prisma, type PrismaClient } from "@prisma/client";
 import { prisma } from "./prisma.js";
 import { getEnv } from "../config/env.js";
 import { sendEmail, isEmailEnabled } from "./email.js";
+import { signJwt, verifyJwtWithPurpose } from "./jwt.js";
 
 type Db = Prisma.TransactionClient | PrismaClient;
 
@@ -190,15 +190,14 @@ interface UnsubscribePayload {
 
 export function signUnsubscribeToken(profileId: string, email: string): string {
   const payload: UnsubscribePayload = { profileId, email, purpose: "newsletter_unsubscribe" };
-  return jwt.sign(payload, getEnv().JWT_SECRET, {
+  return signJwt(payload, {
     expiresIn: `${getEnv().NEWSLETTER_UNSUBSCRIBE_TTL_DAYS}d`,
   });
 }
 
 export function verifyUnsubscribeToken(token: string): { profileId: string; email: string } | null {
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as UnsubscribePayload;
-    if (payload.purpose !== "newsletter_unsubscribe") return null;
+    const payload = verifyJwtWithPurpose(token, "newsletter_unsubscribe");
     if (typeof payload.profileId !== "string" || typeof payload.email !== "string") return null;
     return { profileId: payload.profileId, email: payload.email };
   } catch {
@@ -222,15 +221,14 @@ interface BroadcastUnsubscribePayload {
 
 export function signBroadcastUnsubscribeToken(userId: string): string {
   const payload: BroadcastUnsubscribePayload = { userId, purpose: "broadcast_unsubscribe" };
-  return jwt.sign(payload, getEnv().JWT_SECRET, {
+  return signJwt(payload, {
     expiresIn: `${getEnv().NEWSLETTER_UNSUBSCRIBE_TTL_DAYS}d`,
   });
 }
 
 export function verifyBroadcastUnsubscribeToken(token: string): string | null {
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as BroadcastUnsubscribePayload;
-    if (payload.purpose !== "broadcast_unsubscribe") return null;
+    const payload = verifyJwtWithPurpose(token, "broadcast_unsubscribe");
     if (typeof payload.userId !== "string") return null;
     return payload.userId;
   } catch {

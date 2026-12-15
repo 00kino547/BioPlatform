@@ -63,7 +63,7 @@ const announcementSchema = z
     /** Optional destination; must be http(s) when non-empty. */
     href: z.string().max(500).default(""),
   })
-  .default({})
+  .default({ message: "", href: "" })
   .refine(
     (v) => v.href === "" || /^https?:\/\/[^ ]+$/i.test(v.href),
     "announcement.href must be empty or an http(s) URL"
@@ -155,7 +155,7 @@ const instanceConfigSchema = z.object({
           /** Installed locales (files shipped in the frontend bundle). */
           locales: z.array(z.string().max(16)).default(["en", "es"]),
         })
-        .default({}),
+        .default({ enabled: false, defaultLocale: "en", fallbackLocale: "en", locales: ["en", "es"] }),
       landing: z
         .object({
           tagline: z.string().max(120).default(""),
@@ -164,10 +164,10 @@ const instanceConfigSchema = z.object({
               heading: z.string().max(160).default(""),
               subheading: z.string().max(400).default(""),
             })
-            .default({}),
+            .default({ heading: "", subheading: "" }),
           footerAbout: z.string().max(600).default(""),
         })
-        .default({}),
+        .default({ tagline: "", hero: { heading: "", subheading: "" }, footerAbout: "" }),
       policy: z
         .object({
           operatorName: z.string().max(120).default(""),
@@ -190,16 +190,16 @@ const instanceConfigSchema = z.object({
                */
               disabledAccountGraceDays: z.number().int().min(1).max(365).default(30),
             })
-            .default({}),
+            .default({ intakeEnabled: true, disabledAccountGraceDays: 30 }),
         })
-        .default({}),
+        .default({ operatorName: "", operatorContact: "", jurisdiction: "", dmca: { intakeEnabled: true, disabledAccountGraceDays: 30 } }),
       operational: z
         .object({
           announcement: announcementSchema,
           /** True hides the whole pricing section from the landing page. */
           hidePricing: z.boolean().default(false),
         })
-        .default({}),
+        .default({ announcement: { message: "", href: "" }, hidePricing: false }),
       ads: z
         .object({
           /** Master switch — everything else below is inert while false. */
@@ -219,9 +219,9 @@ const instanceConfigSchema = z.object({
           /** One entry per ad slot; multiple are supported, 1 is the tested path. */
           slots: z.array(adSlotSchema).default([]),
         })
-        .default({}),
+        .default({ enabled: false, verificationMeta: [], slots: [] }),
     })
-    .default({}),
+    .default({ i18n: { enabled: false, defaultLocale: "en", fallbackLocale: "en", locales: ["en", "es"] }, landing: { tagline: "", hero: { heading: "", subheading: "" }, footerAbout: "" }, policy: { operatorName: "", operatorContact: "", jurisdiction: "", dmca: { intakeEnabled: true, disabledAccountGraceDays: 30 } }, operational: { announcement: { message: "", href: "" }, hidePricing: false }, ads: { enabled: false, verificationMeta: [], slots: [] } }),
   private: z
     .object({
       /**
@@ -247,7 +247,7 @@ const instanceConfigSchema = z.object({
        */
       ads: z.record(z.string(), z.string()).default({}),
     })
-    .default({}),
+    .default({ operatorContactEmail: "", ads: {} }),
 });
 
 export type InstanceConfig = z.infer<typeof instanceConfigSchema>;

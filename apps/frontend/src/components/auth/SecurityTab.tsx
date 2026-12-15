@@ -236,7 +236,12 @@ export function SecurityTab() {
 
   const handleBypassToggle = async (value: boolean) => {
     setMsg();
-    const res = await api.oauthSetSettings(value);
+    // F-001: the backend now requires re-authentication (current password or
+    // TOTP code) before changing the 2FA-bypass setting. Reuse the password
+    // already typed into the form when present, otherwise prompt for it.
+    const password = currentPassword || window.prompt(t("security.bypassReauthPrompt")) || "";
+    if (!password) return;
+    const res = await api.oauthSetSettings(value, password);
     if (res.success && res.data) {
       const oauthBypass2fa = res.data.oauthBypass2fa;
       setOauthData((cur) => (cur ? { ...cur, oauthBypass2fa } : cur));

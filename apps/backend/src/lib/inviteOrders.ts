@@ -1,10 +1,10 @@
 import { randomBytes } from "node:crypto";
-import jwt from "jsonwebtoken";
 import type { InviteDb } from "./inviteService.js";
 import { grantInviteCredits } from "./inviteService.js";
 import { prisma } from "./prisma.js";
 import { getEnv } from "../config/env.js";
 import { revokePurchasedGrantForOrder } from "./inviteService.js";
+import { signJwt, verifyJwtWithPurpose } from "./jwt.js";
 
 /**
  * Paid invite orders.
@@ -55,18 +55,15 @@ export interface InvitePurchaseSummary {
  * operators already configure for guest shop purchases.
  */
 export function signInviteClaimToken(orderId: string, ttlDays: number): string {
-  return jwt.sign({ purpose: "invite_claim", orderId }, getEnv().JWT_SECRET, {
+  return signJwt({ purpose: "invite_claim", orderId }, {
     expiresIn: ttlDays * 86400,
   });
 }
 
 export function verifyInviteClaimToken(token: string): string | null {
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as {
-      purpose?: string;
-      orderId?: string;
-    };
-    if (payload.purpose !== "invite_claim" || typeof payload.orderId !== "string") return null;
+    const payload = verifyJwtWithPurpose(token, "invite_claim");
+    if (typeof payload.orderId !== "string") return null;
     return payload.orderId;
   } catch {
     return null;

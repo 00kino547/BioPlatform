@@ -3,7 +3,6 @@ import multer from "multer";
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
-import jwt from "jsonwebtoken";
 import { z } from "zod";
 import type { ProductPurchase, UserTier } from "@prisma/client";
 import type { Prisma } from "@prisma/client";
@@ -18,6 +17,7 @@ import { stripeEnabled, createStripeCheckout } from "../lib/payments/stripe.js";
 import { paypalEnabled, createPayPalOrder } from "../lib/payments/paypal.js";
 import { cryptoEnabled, cryptoProviderIds, createCryptoInvoice } from "../lib/payments/crypto.js";
 import { supportedCoins } from "../lib/payments/rates.js";
+import { verifyJwtWithPurpose } from "../lib/jwt.js";
 import { sendNewsletterEmail } from "../lib/newsletter.js";
 import {
   getProductLimit,
@@ -80,8 +80,8 @@ async function optionalAuth(req: Request, _res: Response, next: NextFunction) {
   if (header?.startsWith("Bearer ")) {
     try {
       const token = header.slice(7);
-      const payload = jwt.verify(token, getEnv().JWT_SECRET) as { userId: string; purpose?: string; av?: number };
-      if (payload.purpose === "auth" && payload.userId) {
+      const payload = verifyJwtWithPurpose(token, "auth");
+      if (payload.userId) {
         const user = await prisma.user.findUnique({
           where: { id: payload.userId },
           select: { id: true, authVersion: true, disabledAt: true },

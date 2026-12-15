@@ -1,5 +1,4 @@
 import { Router, type Request, type Response } from "express";
-import jwt from "jsonwebtoken";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { getEnv } from "../config/env.js";
@@ -9,6 +8,7 @@ import { stripHtml } from "../lib/validation.js";
 import { encryptSecret, decryptSecret } from "../lib/webhook.js";
 import { signToken, signTwoFactorToken, userPublic } from "./auth.js";
 import { isAccountSsoForced } from "../lib/ssoEnforcement.js";
+import { signJwt, verifyJwtWithPurpose, type JwtPayload } from "../lib/jwt.js";
 import {
   authorizationUrl,
   claimsToProfile,
@@ -50,13 +50,12 @@ const STATE_TTL_SECONDS = 10 * 60;
 const EXCHANGE_TTL_SECONDS = 10 * 60;
 
 function ssoJwt<T>(payload: T, expiresInSeconds: number): string {
-  return jwt.sign(payload as jwt.JwtPayload, getEnv().JWT_SECRET, { expiresIn: expiresInSeconds });
+  return signJwt(payload as JwtPayload, { expiresIn: expiresInSeconds });
 }
 
 function verifySsoJwt<T>(token: string, purpose: string): T | null {
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as Record<string, unknown> & { purpose: string };
-    if (payload.purpose !== purpose) return null;
+    const payload = verifyJwtWithPurpose(token, purpose as JwtPayload["purpose"]);
     return payload as T;
   } catch {
     return null;
@@ -96,21 +95,6 @@ function setStateCookie(req: Request, res: Response, token: string) {
 
 function clearStateCookie(res: Response) {
   res.clearCookie(STATE_COOKIE, { path: "/api/auth/sso/callback" });
-}
-
-function bearerUserId(req: Request): string | null {
-  const authHeader = req.headers.authorization;
-  if (!authHeader?.startsWith("Bearer ")) return null;
-  try {
-    const payload = jwt.verify(authHeader.slice(7), getEnv().JWT_SECRET) as {
-      userId?: string;
-      purpose?: string;
-    };
-    if (!payload.userId || payload.purpose !== "auth") return null;
-    return payload.userId;
-  } catch {
-    return null;
-  }
 }
 
 interface LocalUser {
@@ -265,25 +249,51 @@ router.post("/start", async (req, res) => {
     return res.status(400).json({ success: false, error: parsed.error.issues[0].message });
   }
 
+  if (parsed.data.mode === "link") {
+    return requireAuth(req, res, async () => {
+      const userId = req.userId;
+      if (!userId) {
+        return res.status(401).json({ success: false, error: "Login required to link an account" });
+      }
+      const config = await prisma.enterpriseSso.findUnique({ where: { id: parsed.data.configId } });
+      if (!config || !config.enabled) {
+        return res.status(404).json({ success: false, error: "SSO provider not found" });
+      }
+      try {
+        const discovery = await discoverOidc(normalizeDiscoveryUrl(config.issuerUrl));
+        const verifier = createSsoState().verifier;
+        const sessionToken = ssoJwt<SsoStatePayload>(
+          {
+            purpose: "sso_state",
+            configId: config.id,
+            mode: "link",
+            verifier,
+            linkUserId: userId,
+          },
+          STATE_TTL_SECONDS
+        );
+        setStateCookie(req, res, sessionToken);
+
+        const authorizeUrl = authorizationUrl({
+          discovery,
+          clientId: config.clientId,
+          redirectUri: ssoRedirectUri(),
+          state: sessionToken,
+          verifier,
+          scopes: config.scopes,
+        });
+
+        return res.json({ success: true, data: { redirectUrl: authorizeUrl } });
+      } catch (err) {
+        const message = err instanceof EnterpriseSsoError ? err.message : "Could not reach the SSO provider";
+        return res.status(502).json({ success: false, error: message });
+      }
+    });
+  }
+
   const config = await prisma.enterpriseSso.findUnique({ where: { id: parsed.data.configId } });
   if (!config || !config.enabled) {
     return res.status(404).json({ success: false, error: "SSO provider not found" });
-  }
-
-  let linkUserId: string | undefined;
-  if (parsed.data.mode === "link") {
-    // SECURITY: linking only ever binds the *caller's own* account to the
-    // provider's verified identity. Any signed-in user may link an enabled
-    // provider they can see — the caller must be authenticated, but does not
-    // need to own the provider. Access is still proven by the IdP: the callback
-    // requires a verified email, enforces `allowedDomains`, and refuses an
-    // identity already linked to a different account. This is the only path
-    // that creates an identity; `/exchange` can no longer auto-link by email.
-    const userId = bearerUserId(req);
-    if (!userId) {
-      return res.status(401).json({ success: false, error: "Login required to link an account" });
-    }
-    linkUserId = userId;
   }
 
   try {
@@ -293,9 +303,8 @@ router.post("/start", async (req, res) => {
       {
         purpose: "sso_state",
         configId: config.id,
-        mode: linkUserId ? "link" : "login",
+        mode: "login",
         verifier,
-        ...(linkUserId ? { linkUserId } : {}),
       },
       STATE_TTL_SECONDS
     );

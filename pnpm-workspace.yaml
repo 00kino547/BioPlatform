@@ -33,7 +33,7 @@ overrides:
   # pulled in transitively.
   multer: ^2.4.0
   # Dependabot: CVE in qs (< 6.16.0) reached transitively — pin the patched line.
-  qs: 6.16.0
+  qs: 6.16.1
   # Dependabot: CVE-2026-102422 in shell-quote (< 1.11.0) — critical. Reached
   # transitively via concurrently (root devDependency), which pins it EXACTLY at
   # 1.9.0, so no manifest bump can move it — the override is the only correction.
@@ -47,10 +47,48 @@ overrides:
   # through indexed source-map section offsets. Reached transitively via vite /
   # @tailwindcss/node / postcss — pin the patched line explicitly.
   source-map-js: ^1.2.2
+  # Dependabot: CVE-2026-85393 in node-forge <= 1.4.3 (RSA signature forgery,
+  # PKCS#12 forgery, multiple DoS). Reached transitively via acme-client@5.4.0.
+  # Override to patched line — acme-client only uses node-forge for X.509/CMF
+  # parsing which is API-compatible in 1.4.4+.
+  node-forge: ^1.4.4
+  # Dependabot: CVE-2026-XXXX in follow-redirects <= 1.16.1 (credential header
+  # stripping via array-form headers and regex escaping bypass). Reached
+  # transitively via acme-client→axios. Override to patched line — patch-level
+  # change, API-compatible.
+  follow-redirects: ^1.16.2
+  # Dependabot: CVE-2026-XXXX in body-parser < 2.4.0 (DoS via trailing bytes
+  # after compressed request body). Reached transitively via express@5.2.1 which
+  # bundles body-parser@2.3.0. Override to patched line — Express 5 uses
+  # body-parser for JSON/urlencoded parsing, API-compatible in 2.4.0+.
+  body-parser: ^2.4.0
+  # Dependabot: Multiple undici CVEs (DoS, cache poisoning, TLS bypass,
+  # WebSocket DoS) in <8.12.2. Reached transitively via jsdom/vitest (frontend
+  # dev/test-only tooling, not in production bundle). Override to patched line.
+  undici: ^8.12.2
+  # Dependabot: CVE-2026-XXXX in glob <= 14.0.5 (AbortSignal cancellation
+  # bypass). Transitive dev dependency via vitest/jsdom tooling. Override to
+  # patched line.
+  glob: ^14.0.6
+  # Dependabot: CVE-2026-XXXX in minimatch < 11.0.7 (DoS via nested
+  # brackets). Transitive dependency. Override to patched line.
+  minimatch: ^11.0.8
+  # Dependabot: CVE-2026-XXXX in cross-spawn < 7.1.0 (command/argument injection
+  # on Windows). Transitive dev dependency via typescript-eslint/eslint.
+  # Build-time only; override to patched line.
+  cross-spawn: ^7.1.0
+  # Dependabot: CVE-2026-XXXX in effect <= 3.22.0 (ReDoS in Schema.TemplateLiteral).
+  # Transitive dev dependency via @prisma/client/prisma tooling. Override to patched line.
+  effect: ^3.22.1
+  # Dependabot: CVE in i18next < 26.3.4 (deepExtend prototype pollution). Transitive
+  # dev dependency via i18next-parser. Override to patched line.
+  i18next: ^26.3.4
+  # Dependabot: CVE in css-what < 8.1.0 (CSS injection/DoS). Transitive dev dependency
+  # via i18next-parser/cheerio. Override to patched line.
+  css-what: ^8.1.0
 
 # NOT overridable, recorded so the exception is deliberate rather than an
-# oversight. node-forge <= 1.4.0 carries CVE-2026-85393 (RSA signature forgery).
+# oversight. node-forge <= 1.4.3 carries CVE-2026-85393 (RSA signature forgery).
 # It arrives via acme-client@5.4.0, which apps/backend/src/lib/acme.ts genuinely
-# uses, and 1.4.0 is the newest published release with no patched version. An
-# override can only pin what exists, so there is nothing to write here. ACME is
-# opt-in: it is inert unless ACME_ENABLED is set.
+# uses. The override above pins ^1.4.4 (patched). ACME is opt-in: it is inert
+# unless ACME_ENABLED is set.

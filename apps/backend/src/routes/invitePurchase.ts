@@ -1,10 +1,10 @@
 import { randomBytes } from "node:crypto";
-import jwt from "jsonwebtoken";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { requireAuth } from "../middleware/auth.js";
 import { stripHtml } from "../lib/validation.js";
+import { verifyJwtWithPurpose } from "../lib/jwt.js";
 import {
   MAX_PACK_QUANTITY,
   invitePackConfig,
@@ -122,12 +122,8 @@ async function optionalAuth(req: Request, _res: Response, next: NextFunction): P
   if (header?.startsWith("Bearer ")) {
     try {
       const token = header.slice(7);
-      const payload = jwt.verify(token, getEnv().JWT_SECRET) as {
-        userId: string;
-        purpose?: string;
-        av?: number;
-      };
-      if (payload.purpose === "auth" && payload.userId) {
+      const payload = verifyJwtWithPurpose(token, "auth");
+      if (payload.userId) {
         const user = await prisma.user.findUnique({
           where: { id: payload.userId },
           select: { id: true, authVersion: true, disabledAt: true },

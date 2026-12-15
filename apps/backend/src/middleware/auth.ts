@@ -1,10 +1,9 @@
 import { Request, Response, NextFunction } from "express";
-import jwt from "jsonwebtoken";
-import { getEnv } from "../config/env.js";
 import { prisma } from "../lib/prisma.js";
 import { requireCurrentConsent } from "./consent.js";
 import { dmcaAppealUrl } from "../lib/dmca.js";
 import { accountBlock } from "../lib/authGuard.js";
+import { verifyJwt } from "../lib/jwt.js";
 
 export interface AuthPayload {
   userId: string;
@@ -89,7 +88,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   const token = header.slice(7);
 
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as AuthPayload;
+    const payload = verifyJwt(token) as AuthPayload;
     if (payload.purpose !== "auth") {
       return res.status(401).json({ success: false, error: "Invalid token" });
     }

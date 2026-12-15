@@ -3,13 +3,13 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
-import jwt from "jsonwebtoken";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { requireAuth } from "../middleware/auth.js";
 import { requireApiLevel } from "../middleware/admin.js";
 import { getEnv } from "../config/env.js";
 import { isReservedSlug } from "../lib/reservedSlugs.js";
+import { verifyJwtWithPurpose } from "../lib/jwt.js";
 import {
   ALLOWED_PLATFORMS,
   updateProfileSchema,
@@ -46,18 +46,28 @@ function serializeOwnProfile<T extends Record<string, unknown> & { badges?: { id
   return { ...rest, badges: orderBadges(badges, badgeOrder).map((b) => b.id) };
 }
 
-function getViewerId(req: Request): string | undefined {
+async function getViewerId(req: Request): Promise<string | undefined> {
   const header = req.headers.authorization;
   if (!header?.startsWith("Bearer ")) return undefined;
   try {
-    const payload = jwt.verify(header.slice(7), getEnv().JWT_SECRET) as { userId: string; purpose?: string };
-    // Strict: only an `auth`-purpose token counts. A mandatory check (not
-    // merely refusing non-`auth` purposes) closes the residual hole where a
-    // token with NO purpose claim at all — e.g. anything signed under the same
-    // key by another token type that does not set one — would be honoured as
-    // the viewer.
-    if (payload.purpose !== "auth") return undefined;
+    const payload = verifyJwtWithPurpose(header.slice(7), "auth");
     if (typeof payload.userId !== "string" || !payload.userId) return undefined;
+
+    // A4 — re-check authVersion and disabledAt for defense-in-depth.
+    // This prevents a revoked/disabled account from still reading its own
+    // private profile data. The main `requireAuth` middleware already does
+    // this for authenticated routes, but this is a self-access endpoint that
+    // uses optional auth. We still want the same guarantees.
+    const user = await prisma.user.findUnique({
+      where: { id: payload.userId },
+      select: { authVersion: true, disabledAt: true },
+    });
+    if (!user) return undefined;
+    if (user.disabledAt) return undefined;
+    // Match requireAuth exactly: legacy tokens without `av` count as version
+    // 0, so a bumped account's pre-bump tokens stop working here too.
+    if ((payload.av ?? 0) !== user.authVersion) return undefined;
+
     return payload.userId;
   } catch {
     return undefined;
@@ -612,7 +622,7 @@ router.post("/me/import", requireAuth, requireApiLevel("advanced"), (req, res) =
 // Shared rules for public handles (mirror the register schema: 3-32 chars,
 // lowercase letters/numbers/underscores/hyphens, never a reserved route).
 const usernameSchema = z
-  .string({ required_error: "Username is required", invalid_type_error: "Username must be text" })
+  .string()
   .min(3, "Username must be at least 3 characters")
   .max(32, "Username must be 32 characters or fewer")
   .regex(/^[a-z0-9_-]+$/, "Username can only contain lowercase letters, numbers, underscores, and hyphens");
@@ -1408,7 +1418,7 @@ router.get("/:identifier/presence", publicRateLimit, async (req: Request<{ ident
 });
 
 router.get("/:identifier", publicRateLimit, async (req: Request<{ identifier: string }>, res) => {
-  const viewerId = getViewerId(req);
+  const viewerId = await getViewerId(req);
   const identifier = req.params.identifier;
 
   const profileId = await resolveProfileId(identifier);
@@ -1608,7 +1618,7 @@ router.post("/click", publicRateLimit, async (req, res) => {
     return res.status(400).json({ success: false, error: "Unknown ad network" });
   }
 
-  const viewerId = getViewerId(req);
+  const viewerId = await getViewerId(req);
 
   const profile = await prisma.profile.findUnique({
     where: { id: profileId },

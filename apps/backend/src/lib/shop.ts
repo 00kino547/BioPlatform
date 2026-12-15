@@ -1,12 +1,12 @@
 import fs from "fs";
 import path from "path";
-import jwt from "jsonwebtoken";
 import type { UserTier } from "@prisma/client";
 import { getEnv } from "../config/env.js";
 import { prisma } from "./prisma.js";
 import { sendNewsletterEmail } from "./newsletter.js";
 import { getPrimaryStorageProvider } from "./storage/index.js";
 import { resolveUploadAbs, originalsCachePath } from "./mediaStore.js";
+import { signJwt, verifyJwtWithPurpose } from "./jwt.js";
 
 export const PRODUCT_UPLOAD_SUBDIR = "products";
 export const SHOP_PURCHASE_PREFIX = "purchase-";
@@ -79,7 +79,7 @@ interface ClientPayload {
 }
 
 function signPayload(payload: DownloadPayload | ClientPayload, expiresInSeconds: number): string {
-  return jwt.sign(payload, getEnv().JWT_SECRET, { expiresIn: expiresInSeconds });
+  return signJwt(payload, { expiresIn: expiresInSeconds });
 }
 
 export function signDownloadToken(purchaseId: string): string {
@@ -88,8 +88,8 @@ export function signDownloadToken(purchaseId: string): string {
 
 export function verifyDownloadToken(token: string): string | null {
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as DownloadPayload;
-    if (payload.purpose !== "product_download" || typeof payload.purchaseId !== "string") return null;
+    const payload = verifyJwtWithPurpose(token, "product_download");
+    if (typeof payload.purchaseId !== "string") return null;
     return payload.purchaseId;
   } catch {
     return null;
@@ -102,8 +102,8 @@ export function signClientToken(purchaseId: string): string {
 
 export function verifyClientToken(token: string): string | null {
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as ClientPayload;
-    if (payload.purpose !== "product_purchase" || typeof payload.purchaseId !== "string") return null;
+    const payload = verifyJwtWithPurpose(token, "product_purchase");
+    if (typeof payload.purchaseId !== "string") return null;
     return payload.purchaseId;
   } catch {
     return null;

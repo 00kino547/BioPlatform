@@ -1500,10 +1500,10 @@ export const api = {
       method: "DELETE",
     }),
 
-  oauthSetSettings: (oauthBypass2fa: boolean) =>
+  oauthSetSettings: (oauthBypass2fa: boolean, currentPassword?: string) =>
     request<{ oauthBypass2fa: boolean }>("/auth/oauth/settings", {
       method: "PUT",
-      body: JSON.stringify({ oauthBypass2fa }),
+      body: JSON.stringify({ oauthBypass2fa, ...(currentPassword ? { currentPassword } : {}) }),
     }),
 
   pocketbaseConfig: () => request<PocketBaseAuthConfig>("/auth/oauth/pocketbase/config"),

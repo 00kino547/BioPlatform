@@ -26,6 +26,7 @@ import { requireNoUpdateLockdown } from "../lib/versionCheck.js";
 import { isAccountSsoForced, ssoForceBlocksLogin } from "../lib/ssoEnforcement.js";
 import { verifyCaptcha } from "../lib/captcha.js";
 import { bumpAuthVersion } from "../lib/authVersion.js";
+import { signJwt, verifyJwtWithPurpose } from "../lib/jwt.js";
 import {
   applyInviteeDiscount,
   ensureReferralEdge,
@@ -48,30 +49,28 @@ router.use(authRateLimit);
 
 const registerSchema = z.object({
   username: z
-    .string({ required_error: "Username is required", invalid_type_error: "Username must be text" })
+    .string()
     .min(3, "Username must be at least 3 characters")
     .max(32, "Username must be 32 characters or fewer")
     .regex(/^[a-z0-9_-]+$/, "Username can only contain lowercase letters, numbers, underscores, and hyphens")
     .refine((u) => !isReservedSlug(u), "That username is reserved"),
   email: z
-    .string({ required_error: "Email is required", invalid_type_error: "Email must be text" })
+    .string()
     .trim()
     .min(1, "Email is required")
     .max(254, "Email must be 254 characters or fewer")
     .email("Email must be a valid email address"),
   password: z
-    .string({ required_error: "Password is required", invalid_type_error: "Password must be text" })
+    .string()
     .min(8, "Password must be at least 8 characters")
     .max(128, "Password must be 128 characters or fewer"),
   inviteCode: z
-    .string({ required_error: "Invite code is required", invalid_type_error: "Invite code must be text" })
+    .string()
     .trim()
     .min(1, "Invite code is required")
     .max(128, "Invite code must be 128 characters or fewer"),
   captchaToken: z.string().optional(),
-  acceptedPolicies: z.literal(true, {
-    errorMap: () => ({ message: "You must accept the Terms of Service and Privacy Policy" }),
-  }),
+  acceptedPolicies: z.literal(true).refine((v) => v === true, "You must accept the Terms of Service and Privacy Policy"),
   newsletterOptIn: z.boolean().optional(),
 });
 
@@ -157,11 +156,6 @@ async function enforceCaptcha(req: Request, res: Response, token: unknown): Prom
   return false;
 }
 
-interface TwoFactorPayload {
-  userId: string;
-  purpose: "twofactor";
-}
-
 interface AuthPayload {
   userId: string;
   purpose: "auth";
@@ -186,11 +180,11 @@ export async function signToken(userId: string, expiresIn: string) {
     purpose: "auth",
     ...(user ? { av: user.authVersion } : {}),
   };
-  return jwt.sign(payload, getEnv().JWT_SECRET, { expiresIn: expiresIn as jwt.SignOptions["expiresIn"] });
+  return signJwt(payload, { expiresIn: expiresIn as jwt.SignOptions["expiresIn"] });
 }
 
 export function signTwoFactorToken(userId: string) {
-  return jwt.sign({ userId, purpose: "twofactor" }, getEnv().JWT_SECRET, { expiresIn: "5m" });
+  return signJwt({ userId, purpose: "twofactor" }, { expiresIn: "5m" });
 }
 
 /**
@@ -242,8 +236,7 @@ async function finishPasskeyLogin(
 
 function verifyTwoFactorToken(token: string): string | null {
   try {
-    const payload = jwt.verify(token, getEnv().JWT_SECRET) as TwoFactorPayload;
-    if (payload.purpose !== "twofactor") return null;
+    const payload = verifyJwtWithPurpose(token, "twofactor");
     return payload.userId;
   } catch {
     return null;
@@ -447,9 +440,8 @@ router.post("/register", async (req, res) => {
     // until the email is confirmed via a signed link. The email send is
     // best-effort — if SMTP is off, the sender is re-requested later through
     // /verify-email/send.
-    const verifyToken = jwt.sign(
+    const verifyToken = signJwt(
       { userId: user.user.id, email: user.user.email, purpose: "email_verify" },
-      env.JWT_SECRET,
       { expiresIn: `${env.EMAIL_VERIFY_TOKEN_TTL_HOURS}h` as jwt.SignOptions["expiresIn"] }
     );
     const verifyUrl = `${env.CORS_ORIGIN}/verify-email?token=${encodeURIComponent(verifyToken)}`;
@@ -1189,7 +1181,7 @@ router.post("/unlock", async (req, res) => {
     return res.json({ success: true, data: { sent: true } });
   }
 
-  const token = jwt.sign({ userId: user.id, purpose: "unlock" }, getEnv().JWT_SECRET, {
+  const token = signJwt({ userId: user.id, purpose: "unlock" }, {
     expiresIn: `${getEnv().AUTH_UNLOCK_TOKEN_TTL_MINUTES}m`,
   });
   const unlockUrl = `${getEnv().CORS_ORIGIN}/unlock?token=${encodeURIComponent(token)}`;
@@ -1225,7 +1217,7 @@ router.post("/unlock/verify", async (req, res) => {
 
   let payload: { userId: string; purpose?: string } | null = null;
   try {
-    payload = jwt.verify(parsed.data.token, getEnv().JWT_SECRET) as { userId: string; purpose?: string };
+    payload = verifyJwtWithPurpose(parsed.data.token, "unlock");
   } catch {
     return res.status(400).json({ success: false, error: "Invalid or expired unlock link" });
   }
@@ -1291,11 +1283,7 @@ router.post("/verify-email", async (req, res) => {
 
   let payload: { userId: string; email?: string; purpose?: string } | null = null;
   try {
-    payload = jwt.verify(parsed.data.token, getEnv().JWT_SECRET) as {
-      userId: string;
-      email?: string;
-      purpose?: string;
-    };
+    payload = verifyJwtWithPurpose(parsed.data.token, "email_verify");
   } catch {
     return res.status(400).json({ success: false, error: "Invalid or expired verification link" });
   }
@@ -1318,6 +1306,9 @@ router.post("/verify-email", async (req, res) => {
     where: { id: user.id },
     data: { emailVerified: true, emailVerifiedAt: new Date() },
   });
+
+  // A4 — invalidate sessions on email verification.
+  await bumpAuthVersion(user.id);
 
   res.json({ success: true, data: { status: "verified" } });
 });
@@ -1351,9 +1342,8 @@ router.post("/verify-email/send", async (req, res) => {
   }
 
   const env = getEnv();
-  const token = jwt.sign(
+  const token = signJwt(
     { userId: user.id, email: user.email, purpose: "email_verify" },
-    env.JWT_SECRET,
     { expiresIn: `${env.EMAIL_VERIFY_TOKEN_TTL_HOURS}h` as jwt.SignOptions["expiresIn"] }
   );
   const verifyUrl = `${env.CORS_ORIGIN}/verify-email?token=${encodeURIComponent(token)}`;

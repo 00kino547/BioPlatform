@@ -852,8 +852,8 @@ export const openapi = {
       put: {
         tags: ["Auth"],
         summary: "Toggle whether SSO skips your 2FA step (when the instance allows it)",
-        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["oauthBypass2fa"], properties: { oauthBypass2fa: { type: "boolean" } } } } } },
-        responses: { "200": { description: "Updated flag" }, "403": { description: "SSO_2FA_BYPASS_ALLOWED is false on this instance" } },
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["oauthBypass2fa"], properties: { oauthBypass2fa: { type: "boolean" }, currentPassword: { type: "string" }, totpCode: { type: "string" } } } } } },
+        responses: { "200": { description: "Updated flag" }, "401": { description: "Current password or 2FA code required/incorrect" }, "403": { description: "SSO_2FA_BYPASS_ALLOWED is false on this instance" } },
       },
     },
     "/auth/oauth/pocketbase/config": {

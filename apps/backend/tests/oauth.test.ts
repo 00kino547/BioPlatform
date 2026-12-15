@@ -492,17 +492,73 @@ test("unlink removes a provider", async () => {
 });
 
 test("settings toggle requires the instance flag (allowed here) and persists", async () => {
-  const user = await mkUser("sso_settings_user");
+  const bcrypt = await import("bcrypt");
+  const password = "test-password-123";
+  const passwordHash = await bcrypt.hash(password, 12);
+  const user = await prisma.user.create({
+    data: {
+      acceptedTosVersion: POLICY_VERSIONS.tos,
+      acceptedPrivacyVersion: POLICY_VERSIONS.privacy,
+      acceptedPoliciesAt: new Date(),
+      username: "sso_settings_user",
+      email: "sso_settings_user@test.local",
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      passwordHash,
+      roleId,
+      oauthBypass2fa: false,
+    },
+  });
   const token = signAuth(user.id);
   const { status, body } = await request("/api/auth/oauth/settings", {
     method: "PUT",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ oauthBypass2fa: true }),
+    body: JSON.stringify({ oauthBypass2fa: true, currentPassword: password }),
   });
-  assert.equal(status, 200);
+  assert.equal(status, 200, JSON.stringify(body));
   assert.equal(body.data.oauthBypass2fa, true);
   const after = await prisma.user.findUnique({ where: { id: user.id } });
   assert.equal(after!.oauthBypass2fa, true);
+});
+
+// F-001 regression: a bare session token must NOT be able to flip the 2FA
+// bypass — re-authentication (current password or TOTP code) is required.
+test("settings toggle without re-authentication is rejected (F-001)", async () => {
+  const bcrypt = await import("bcrypt");
+  const password = "test-password-456";
+  const passwordHash = await bcrypt.hash(password, 12);
+  const user = await prisma.user.create({
+    data: {
+      acceptedTosVersion: POLICY_VERSIONS.tos,
+      acceptedPrivacyVersion: POLICY_VERSIONS.privacy,
+      acceptedPoliciesAt: new Date(),
+      username: "sso_settings_noauth",
+      email: "sso_settings_noauth@test.local",
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      passwordHash,
+      roleId,
+      oauthBypass2fa: false,
+    },
+  });
+  const token = signAuth(user.id);
+
+  const missing = await request("/api/auth/oauth/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ oauthBypass2fa: true }),
+  });
+  assert.equal(missing.status, 401, JSON.stringify(missing.body));
+
+  const wrong = await request("/api/auth/oauth/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ oauthBypass2fa: true, currentPassword: "not-the-password" }),
+  });
+  assert.equal(wrong.status, 401, JSON.stringify(wrong.body));
+
+  const after = await prisma.user.findUnique({ where: { id: user.id } });
+  assert.equal(after!.oauthBypass2fa, false);
 });
 
 test("signup stores a self-typed email as UNVERIFIED, issues no session (A3a)", async () => {
